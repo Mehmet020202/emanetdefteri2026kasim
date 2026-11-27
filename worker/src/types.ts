@@ -39,7 +39,8 @@ export type KatipIntentType =
   | 'statement_request'
   | 'mutate_emanet'
   | 'mutate_debt'
-  | 'mutate_customer_add';
+  | 'mutate_customer_add'
+  | 'mutate_type_add';
 
 export type DateRangePreset = 'today' | 'this_week' | 'this_month' | 'all' | 'custom';
 
@@ -66,6 +67,13 @@ export interface ParsedKatipIntent {
     email?: string;
     adres?: string;
     not?: string;
+  };
+  newType?: {
+    isim: string;
+    takipSekli?: TakipSekli;
+    sembol?: string;
+    renk?: string;
+    aciklama?: string;
   };
 }
 
@@ -119,7 +127,8 @@ export interface PendingActionInput {
     | 'emanet-al'
     | 'borc-ver'
     | 'borc-ode'
-    | 'customer-add';
+    | 'customer-add'
+    | 'type-add';
   payload: Record<string, unknown>;
   expiresAt: number;
 }

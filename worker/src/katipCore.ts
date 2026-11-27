@@ -433,6 +433,64 @@ export function evaluateKatipIntent(params: {
     };
   }
 
+  if (intent.intent === 'mutate_type_add') {
+    const isim = (intent.newType?.isim || intent.typeQuery || '').trim();
+    if (!isim) {
+      return {
+        kind: 'clarification_needed',
+        message: 'Yeni altın/emanet türü oluşturmak için tür adını belirtin (ör. "22 ayar Trabzon hasır").',
+      };
+    }
+
+    const foldedNew = foldTurkishForSearch(isim);
+    const duplicate = snapshot.emanetTypes.some(
+      (t) => foldTurkishForSearch(t.isim) === foldedNew,
+    );
+    if (duplicate) {
+      return {
+        kind: 'validation_error',
+        message: `"${isim}" adında bir emanet/altın türü zaten tanımlı.`,
+      };
+    }
+
+    const takipSekli = normalizeTakipSekli(intent.newType?.takipSekli || 'gram');
+    const sembol =
+      (intent.newType?.sembol || '').trim() ||
+      (takipSekli === 'TL' ? '₺' : takipSekli === 'adet' ? '🪙' : 'Au');
+    const renk = (intent.newType?.renk || '').trim() || '#B38B3F';
+    const nowIso = now.toISOString();
+    const recordId = `katip_${actionId}`;
+
+    const typePayload: EmanetType = {
+      id: recordId,
+      isim,
+      takipSekli,
+      sembol,
+      renk,
+      aciklama: (intent.newType?.aciklama || '').trim(),
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    const summary = `Tür Adı: ${isim}\nTakip Şekli: ${takipSekli}\nSembol: ${sembol}\nİşlem: Yeni emanet/altın türü kaydı`;
+    return {
+      kind: 'needs_confirmation',
+      message: `${summary}\n\nBu türü oluşturmamı onaylıyor musunuz?`,
+      pendingAction: {
+        actionId,
+        uid,
+        source,
+        summary,
+        musteriId: `new_type:${foldedNew}`,
+        targetCollection: 'emanetTypes',
+        deterministicRecordId: recordId,
+        operationType: 'type-add',
+        payload: typePayload as unknown as Record<string, unknown>,
+        expiresAt: now.getTime() + 5 * 60 * 1000,
+      },
+    };
+  }
+
   // Remaining intents require resolving an existing customer
   const customerMatches = resolveCustomerMatches(snapshot.customers, intent.customerQuery || '');
   if (customerMatches.length === 0) {
@@ -665,6 +723,18 @@ export function validateActionAgainstLiveSnapshot(params: {
         valid: false,
         reason: `"${ad} ${soyad}" adında kayıtlı bir müşteri zaten mevcut.`,
       };
+    }
+    return { valid: true };
+  }
+
+  if (operationType === 'type-add') {
+    const isim = String(payload.isim || '').trim();
+    if (!isim) {
+      return { valid: false, reason: 'Emanet/altın türü adı zorunludur.' };
+    }
+    const folded = foldTurkishForSearch(isim);
+    if (snapshot.emanetTypes.some((t) => foldTurkishForSearch(t.isim) === folded)) {
+      return { valid: false, reason: `"${isim}" adında bir emanet/altın türü zaten mevcut.` };
     }
     return { valid: true };
   }

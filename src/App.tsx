@@ -16,6 +16,7 @@ import { ReportsPage } from './pages/ReportsPage';
 import { InteractiveReportsPage } from './pages/InteractiveReportsPage';
 import { TrashPage } from './pages/TrashPage';
 import { SettingsPage } from './pages/SettingsPage';
+import { KatipPage } from './pages/KatipPage';
 
 const AppRoutes: React.FC = () => {
   const { user, loading } = useAuth();
@@ -51,6 +52,7 @@ const AppRoutes: React.FC = () => {
           <Route path="/interaktif-raporlar" element={<InteractiveReportsPage />} />
           <Route path="/cop-kutusu" element={<TrashPage />} />
           <Route path="/ayarlar" element={<SettingsPage />} />
+          <Route path="/katip" element={<KatipPage />} />
           <Route path="*" element={<Navigate to="/" replace />} />
         </Route>
       </Routes>

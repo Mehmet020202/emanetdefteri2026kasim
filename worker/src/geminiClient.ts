@@ -30,6 +30,7 @@ const KATIP_INTENT_RESPONSE_SCHEMA = {
         'mutate_emanet',
         'mutate_debt',
         'mutate_customer_add',
+        'mutate_type_add',
       ],
     },
     customerQuery: { type: 'STRING' },
@@ -59,6 +60,16 @@ const KATIP_INTENT_RESPONSE_SCHEMA = {
         email: { type: 'STRING' },
         adres: { type: 'STRING' },
         not: { type: 'STRING' },
+      },
+    },
+    newType: {
+      type: 'OBJECT',
+      properties: {
+        isim: { type: 'STRING' },
+        takipSekli: { type: 'STRING', enum: ['gram', 'adet', 'TL'] },
+        sembol: { type: 'STRING' },
+        renk: { type: 'STRING' },
+        aciklama: { type: 'STRING' },
       },
     },
   },
@@ -115,6 +126,8 @@ export async function parseKatipIntentWithGemini(
     'Borç ödeme/tahsilat için intent="mutate_debt", borcIslemTipi="borc-ode" kullan.',
     'Hesap ekstresi / PDF raporu istekleri için intent="statement_request" kullan.',
     'Yeni müşteri ekleme için intent="mutate_customer_add" ve newCustomer alanlarını doldur.',
+    'Yeni altın/emanet türü oluşturma için intent="mutate_type_add" ve newType (isim, takipSekli: gram|adet|TL) alanlarını doldur; takipSekli belirtilmemişse altın türlerinde varsayılan "gram" kullan.',
+    'Bir müşterinin toplam emanet veya borç bakiyesi sorulduğunda intent="query_customer_balance" ve customerQuery doldur.',
   ].join('\n');
 
   const url = `${baseUrl}/models/${encodeURIComponent(model)}:generateContent`;

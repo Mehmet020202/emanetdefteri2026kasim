@@ -16,10 +16,12 @@ import {
   WifiOff,
   Download,
   RefreshCw,
+  MessageSquareText,
 } from 'lucide-react';
 import { useAuth } from '../contexts/AuthContext';
 import { useData } from '../contexts/DataContext';
 import { usePWAInstall } from '../hooks/usePWAInstall';
+import { KatipPanel } from './KatipPanel';
 import { Modal } from './Modal';
 
 interface NavItem {
@@ -39,6 +41,7 @@ const NAV_ITEMS: NavItem[] = [
   { to: '/interaktif-raporlar', label: 'İnteraktif Raporlar', shortLabel: 'Analiz', icon: BarChart3 },
   { to: '/cop-kutusu', label: 'Geri Dönüşüm Kutusu', shortLabel: 'Çöp', icon: Trash2 },
   { to: '/ayarlar', label: 'Ayarlar', shortLabel: 'Ayarlar', icon: Settings },
+  { to: '/katip', label: 'KÂTİP Asistan', shortLabel: 'KÂTİP', icon: MessageSquareText },
 ];
 
 function getPageTitle(pathname: string): string {
@@ -56,6 +59,7 @@ export const Layout: React.FC = () => {
 
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [iosGuideOpen, setIosGuideOpen] = useState(false);
+  const [katipDrawerOpen, setKatipDrawerOpen] = useState(false);
 
   const pageTitle = getPageTitle(location.pathname);
   const hasConnectionIssue = !isOnline || !isRtdbConnected;
@@ -153,6 +157,17 @@ export const Layout: React.FC = () => {
                 <WifiOff className="h-3.5 w-3.5 shrink-0" />
                 <span>{!isOnline ? 'Çevrimdışı' : 'Bağlantı Bekleniyor'}</span>
               </span>
+            )}
+
+            {location.pathname !== '/katip' && (
+              <button
+                type="button"
+                onClick={() => setKatipDrawerOpen(true)}
+                className="inline-flex h-9 items-center gap-1.5 rounded-lg border border-[#B38B3F]/45 bg-[#FAF8F4] px-3 text-xs font-semibold text-[#8B6924] transition-colors hover:bg-[#F3EFE6] dark:border-[#C9A45C]/45 dark:bg-[#23221E] dark:text-[#D1AF68] dark:hover:bg-[#2E2C26]"
+              >
+                <MessageSquareText className="h-3.5 w-3.5" />
+                <span>KÂTİP</span>
+              </button>
             )}
 
             {shouldShowBanner && (
@@ -360,6 +375,35 @@ export const Layout: React.FC = () => {
           </button>
         </div>
       </Modal>
+
+      {/* Quick Slide-Over KÂTİP Drawer */}
+      {katipDrawerOpen && (
+        <div
+          className="fixed inset-0 z-50 flex justify-end bg-[#1A1917]/55"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setKatipDrawerOpen(false);
+          }}
+        >
+          <div className="flex h-full w-full max-w-lg flex-col bg-[#FAF8F4] p-3 sm:p-4 dark:bg-[#121210]">
+            <div className="mb-2 flex items-center justify-between px-1">
+              <span className="font-display text-sm font-bold text-[#1A1917] dark:text-[#F4F0E8]">
+                Hızlı KÂTİP Penceresi
+              </span>
+              <button
+                type="button"
+                onClick={() => setKatipDrawerOpen(false)}
+                aria-label="KÂTİP penceresini kapat"
+                className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#E5DFD3] bg-white text-[#524E46] hover:bg-[#F3EFE6] dark:border-[#2C2A25] dark:bg-[#181714] dark:text-[#CFC9BD]"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="min-h-0 flex-1">
+              <KatipPanel compact />
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };
