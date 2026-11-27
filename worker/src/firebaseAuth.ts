@@ -168,11 +168,13 @@ export class FirebaseCoordinatorTokenProvider {
   private readonly cache = new Map<string, CachedIdToken>();
   private readonly serviceAccount: FirebaseServiceAccount;
   private readonly firebaseWebApiKey: string;
+  private readonly identityToolkitBaseUrl: string;
   private readonly fetchFn: FetchLike;
 
   constructor(params: {
     serviceAccount: FirebaseServiceAccount;
     firebaseWebApiKey: string;
+    identityToolkitBaseUrl?: string;
     fetchFn?: FetchLike;
   }) {
     if (!params.firebaseWebApiKey.trim()) {
@@ -180,7 +182,12 @@ export class FirebaseCoordinatorTokenProvider {
     }
     this.serviceAccount = params.serviceAccount;
     this.firebaseWebApiKey = params.firebaseWebApiKey.trim();
-    this.fetchFn = params.fetchFn ?? fetch;
+    this.identityToolkitBaseUrl = (
+      params.identityToolkitBaseUrl || 'https://identitytoolkit.googleapis.com/v1'
+    )
+      .trim()
+      .replace(/\/+$/g, '');
+    this.fetchFn = params.fetchFn ?? ((input, init) => fetch(input, init));
   }
 
   public clearCache(uid?: string): void {
@@ -214,7 +221,7 @@ export class FirebaseCoordinatorTokenProvider {
       nowSeconds: Math.floor(nowMs / 1000),
     });
 
-    const url = `https://identitytoolkit.googleapis.com/v1/accounts:signInWithCustomToken?key=${encodeURIComponent(this.firebaseWebApiKey)}`;
+    const url = `${this.identityToolkitBaseUrl}/accounts:signInWithCustomToken?key=${encodeURIComponent(this.firebaseWebApiKey)}`;
     const response = await this.fetchFn(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },

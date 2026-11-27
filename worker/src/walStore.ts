@@ -56,10 +56,10 @@ export class SqliteWalStore implements WalStore {
         updated_at INTEGER NOT NULL
       );
     `);
-    this.sql.exec(`
-      INSERT OR IGNORE INTO fencing_state (id, current_epoch, updated_at)
-      VALUES (1, 0, ${Date.now()});
-    `);
+    this.sql.exec(
+      'INSERT OR IGNORE INTO fencing_state (id, current_epoch, updated_at) VALUES (1, 0, ?)',
+      Date.now(),
+    );
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS pending_actions (
         action_id TEXT PRIMARY KEY,
@@ -115,7 +115,7 @@ export class SqliteWalStore implements WalStore {
   public getCurrentFencingEpoch(): number {
     const row = this.sql
       .exec<{ current_epoch: number }>('SELECT current_epoch FROM fencing_state WHERE id = 1')
-      .one();
+      .toArray()[0];
     return row ? Number(row.current_epoch) : 0;
   }
 
@@ -173,7 +173,7 @@ export class SqliteWalStore implements WalStore {
   public getPendingAction(actionId: string): StoredPendingAction | null {
     const row = this.sql
       .exec<Record<string, unknown>>('SELECT * FROM pending_actions WHERE action_id = ?', actionId)
-      .one();
+      .toArray()[0];
     if (!row) return null;
     return {
       actionId: String(row.action_id),
@@ -232,7 +232,7 @@ export class SqliteWalStore implements WalStore {
   public getWalEntry(actionId: string): WalEntry | null {
     const row = this.sql
       .exec<Record<string, unknown>>('SELECT * FROM tx_wal WHERE action_id = ?', actionId)
-      .one();
+      .toArray()[0];
     return row ? this.mapWalRow(row) : null;
   }
 
@@ -280,7 +280,7 @@ export class SqliteWalStore implements WalStore {
   public getTelegramUpdate(updateId: number): TelegramUpdateRecord | null {
     const row = this.sql
       .exec<Record<string, unknown>>('SELECT * FROM telegram_updates WHERE update_id = ?', updateId)
-      .one();
+      .toArray()[0];
     if (!row) return null;
     return {
       updateId: Number(row.update_id),

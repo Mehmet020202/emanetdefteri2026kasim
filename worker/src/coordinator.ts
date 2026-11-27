@@ -1,8 +1,23 @@
+import { normalizeTakipSekli, toPositiveAmount } from '../../src/lib/calculations.js';
+import {
+  getNextCustomerSira,
+  isDuplicateCustomerName,
+  toIsoStringSafe,
+  validateDebtPaymentAmount,
+  validateReturnAmount,
+} from '../../src/lib/validators';
 import { validateActionAgainstLiveSnapshot } from './katipCore';
+import type { LedgerCommand, LedgerCommandResult } from './ledgerContract';
 import type {
+  Customer,
+  DebtRecord,
   DurableObjectStateLike,
+  EmanetRecord,
+  EmanetType,
+  LedgerSnapshot,
   PendingActionInput,
   RtdbAdapter,
+  TargetCollection,
   TelegramUpdateRecord,
   WalEntry,
 } from './types';
@@ -177,15 +192,32 @@ export class KatipCoordinator {
           );
         }
 
-        // Step 2: Only AFTER katipRevoked = true succeeded, check whether the old PUT
+        // Step 2: Only AFTER katipRevoked = true succeeded, check whether the old write
         // had already landed on Firebase prior to revocation.
-        const existingRecord = await this.rtdb.getRecord(
-          this.uid,
-          entry.targetCollection,
-          entry.deterministicRecordId,
-          authToken,
-          controller.signal,
-        );
+        let parsedPayload: Record<string, unknown> | null = null;
+        try {
+          parsedPayload = JSON.parse(entry.payloadJson) as Record<string, unknown>;
+        } catch {
+          parsedPayload = null;
+        }
+
+        const existingRecord =
+          parsedPayload?.__writeMode === 'patch' &&
+          typeof parsedPayload.__mutationSentinelKey === 'string'
+            ? await this.rtdb.getRecord(
+                this.uid,
+                'katipMutations',
+                parsedPayload.__mutationSentinelKey,
+                authToken,
+                controller.signal,
+              )
+            : await this.rtdb.getRecord(
+                this.uid,
+                entry.targetCollection,
+                entry.deterministicRecordId,
+                authToken,
+                controller.signal,
+              );
 
         if (!existingRecord) {
           this.wal.updateWalStatus(
@@ -203,14 +235,14 @@ export class KatipCoordinator {
           return;
         }
 
-        // Old PUT did land before revocation: finalize audit log & mark completed (never write twice)
+        // Old PUT/PATCH did land before revocation: finalize audit log & mark completed (never write twice)
         this.wal.updateWalStatus(entry.actionId, 'RECORD_WRITTEN', undefined, this.nowFn());
       }
 
       if (entry.status === 'RECORD_WRITTEN' || this.wal.getWalEntry(entry.actionId)?.status === 'RECORD_WRITTEN') {
         await this.rtdb.writeAuditLog(
           this.uid,
-          entry.actionId,
+          sanitizeRtdbKey(entry.actionId),
           {
             actionId: entry.actionId,
             musteriId: entry.musteriId,
@@ -236,6 +268,251 @@ export class KatipCoordinator {
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  /**
+   * Executes a read-and-preview task after clearing the uncertain-write barrier and fetching a fresh snapshot.
+   * Passes an in-lock `registerPendingAction` helper so callers do not re-enter `enqueueExclusive`.
+   */
+  public async readWithBarrier<T>(
+    task: (
+      snapshot: LedgerSnapshot,
+      inLock: { registerPendingAction: (input: PendingActionInput) => void },
+    ) => Promise<T> | T,
+  ): Promise<T> {
+    return this.enqueueExclusive(async () => {
+      await this.reconcileUncertainTransactions();
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.writeTimeoutMs);
+      try {
+        const authToken = await this.getAuthToken(this.uid, controller.signal);
+        const snapshot = await this.rtdb.fetchSnapshot(this.uid, authToken, controller.signal);
+        return await task(snapshot, {
+          registerPendingAction: (input: PendingActionInput) => {
+            if (input.uid !== this.uid) {
+              throw new Error('Pending action UID uyuşmazlığı.');
+            }
+            this.wal.savePendingAction(input, this.nowFn());
+          },
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+    });
+  }
+
+  /**
+   * Executes a direct Option B ledger mutation command through the same serialized queue,
+   * WAL, fencing epoch, live-snapshot validator, and uncertain-write barrier as KÂTİP.
+   */
+  public async executeLedgerCommand(command: LedgerCommand): Promise<LedgerCommandResult> {
+    const rawMutId = (command.clientMutationId || '').trim();
+    if (!rawMutId) {
+      return {
+        ok: false,
+        status: 'rejected',
+        message: 'İşlem kimliği (clientMutationId) zorunludur.',
+      };
+    }
+
+    const actionId = `ledger_${sanitizeRtdbKey(rawMutId)}`;
+
+    return this.enqueueExclusive(async () => {
+      try {
+        await this.reconcileUncertainTransactions();
+      } catch (err) {
+        if (err instanceof UncertainWriteBarrierError) {
+          return { ok: false, status: 'barrier_blocked', message: err.message };
+        }
+        throw err;
+      }
+
+      const existingWal = this.wal.getWalEntry(actionId);
+      if (existingWal?.status === 'COMPLETED') {
+        return {
+          ok: true,
+          idempotentReplay: true,
+          status: 'completed',
+          recordId: existingWal.deterministicRecordId,
+          epoch: existingWal.epoch,
+          message: 'Bu işlem daha önce tamamlandı (mükerrer yazım engellendi).',
+        };
+      }
+      if (existingWal?.status === 'ABORTED_REVOKED') {
+        return {
+          ok: false,
+          status: 'aborted_revoked',
+          epoch: existingWal.epoch,
+          message: existingWal.errorMessage || 'Bu işlem zaman aşımı bariyeri ile durdurulmuş.',
+        };
+      }
+
+      const epoch = this.wal.nextFencingEpoch(this.nowFn());
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), this.writeTimeoutMs);
+
+      try {
+        const authToken = await this.getAuthToken(this.uid, controller.signal);
+        const snapshot = await this.rtdb.fetchSnapshot(this.uid, authToken, controller.signal);
+        const nowMs = this.nowFn();
+        const plan = buildLedgerWritePlan({
+          command,
+          snapshot,
+          actionId,
+          epoch,
+          nowMs,
+        });
+
+        if (!plan.valid) {
+          const walFail: WalEntry = {
+            actionId,
+            uid: this.uid,
+            musteriId: plan.musteriId || '__global__',
+            epoch,
+            operationType: command.kind,
+            targetCollection: plan.targetCollection || 'customers',
+            deterministicRecordId: plan.deterministicRecordId || actionId,
+            payloadJson: JSON.stringify({ commandKind: command.kind }),
+            status: 'FAILED',
+            errorMessage: plan.reason,
+            createdAt: nowMs,
+            updatedAt: nowMs,
+          };
+          this.wal.upsertWalEntry(walFail);
+          return {
+            ok: false,
+            status: 'rejected',
+            epoch,
+            message: plan.reason,
+          };
+        }
+
+        const storedWalPayload =
+          plan.writeMode === 'put'
+            ? (plan.recordPayload as Record<string, unknown>)
+            : {
+                __writeMode: 'patch',
+                __mutationSentinelKey: plan.mutationSentinelKey,
+                updates: plan.patchUpdates,
+              };
+
+        const walEntry: WalEntry = {
+          actionId,
+          uid: this.uid,
+          musteriId: plan.musteriId,
+          epoch,
+          operationType: command.kind,
+          targetCollection: plan.targetCollection,
+          deterministicRecordId: plan.deterministicRecordId,
+          payloadJson: JSON.stringify(storedWalPayload),
+          status: 'WRITING_RTDB',
+          createdAt: nowMs,
+          updatedAt: nowMs,
+        };
+        this.wal.upsertWalEntry(walEntry);
+        this.assertActiveEpoch(actionId, epoch);
+
+        if (this.hooks.onBeforeFinancialPut) {
+          await this.hooks.onBeforeFinancialPut(walEntry, () =>
+            this.assertActiveEpoch(actionId, epoch),
+          );
+        }
+
+        try {
+          if (plan.writeMode === 'put') {
+            await this.rtdb.putRecord(
+              this.uid,
+              plan.targetCollection,
+              plan.deterministicRecordId,
+              plan.recordPayload,
+              authToken,
+              controller.signal,
+            );
+          } else {
+            await this.rtdb.patchUserPaths(
+              this.uid,
+              plan.patchUpdates,
+              authToken,
+              controller.signal,
+            );
+          }
+        } catch (writeErr) {
+          this.wal.updateWalStatus(
+            actionId,
+            'UNCERTAIN_RECONCILING',
+            writeErr instanceof Error ? writeErr.message : String(writeErr),
+            this.nowFn(),
+          );
+          await this.reconcileSingleEntry(this.wal.getWalEntry(actionId)!);
+          const settled = this.wal.getWalEntry(actionId);
+          if (settled?.status === 'COMPLETED') {
+            return {
+              ok: true,
+              status: 'completed',
+              recordId: plan.deterministicRecordId,
+              epoch,
+              message: plan.successMessage,
+              data: plan.responseData,
+            };
+          }
+          return {
+            ok: false,
+            status: 'aborted_revoked',
+            epoch,
+            message:
+              settled?.errorMessage ||
+              'Yazım zaman aşımına uğradı ve iptal bariyeriyle güvenle durduruldu.',
+          };
+        }
+
+        this.wal.updateWalStatus(actionId, 'RECORD_WRITTEN', undefined, this.nowFn());
+
+        if (this.hooks.onAfterFinancialPutBeforeLog) {
+          await this.hooks.onAfterFinancialPutBeforeLog(this.wal.getWalEntry(actionId)!);
+        }
+
+        await this.rtdb.writeAuditLog(
+          this.uid,
+          actionId,
+          {
+            actionId,
+            musteriId: plan.musteriId,
+            operationType: command.kind,
+            targetCollection: plan.targetCollection,
+            recordId: plan.deterministicRecordId,
+            source: 'web_ledger',
+            epoch,
+            createdAt: new Date(this.nowFn()).toISOString(),
+          },
+          authToken,
+          controller.signal,
+        );
+
+        this.wal.updateWalStatus(actionId, 'LOGGED', undefined, this.nowFn());
+        this.wal.updateWalStatus(actionId, 'COMPLETED', undefined, this.nowFn());
+
+        return {
+          ok: true,
+          status: 'completed',
+          recordId: plan.deterministicRecordId,
+          epoch,
+          message: plan.successMessage,
+          data: plan.responseData,
+        };
+      } catch (err) {
+        if (err instanceof StaleEpochError) {
+          return { ok: false, status: 'rejected', epoch, message: err.message };
+        }
+        if (err instanceof UncertainWriteBarrierError) {
+          return { ok: false, status: 'barrier_blocked', epoch, message: err.message };
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        this.wal.updateWalStatus(actionId, 'FAILED', msg, this.nowFn());
+        return { ok: false, status: 'rejected', epoch, message: msg };
+      } finally {
+        clearTimeout(timer);
+      }
+    });
   }
 
   public async cancelPendingAction(actionId: string): Promise<ConfirmActionOutcome> {
@@ -634,4 +911,643 @@ export function createSqliteCoordinator(params: {
     getAuthToken: params.getAuthToken,
     doState: params.doState,
   });
+}
+
+const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
+
+export function sanitizeRtdbKey(raw: string): string {
+  return raw.replace(/[/.#$[\]]/g, '_').trim();
+}
+
+type WritePlan =
+  | {
+      valid: false;
+      reason: string;
+      musteriId?: string;
+      targetCollection?: TargetCollection;
+      deterministicRecordId?: string;
+    }
+  | {
+      valid: true;
+      writeMode: 'put';
+      targetCollection: TargetCollection;
+      deterministicRecordId: string;
+      musteriId: string;
+      recordPayload: unknown;
+      successMessage: string;
+      responseData?: unknown;
+    }
+  | {
+      valid: true;
+      writeMode: 'patch';
+      targetCollection: TargetCollection;
+      deterministicRecordId: string;
+      musteriId: string;
+      mutationSentinelKey: string;
+      patchUpdates: Record<string, unknown>;
+      successMessage: string;
+      responseData?: unknown;
+    };
+
+function buildLedgerWritePlan(params: {
+  command: LedgerCommand;
+  snapshot: LedgerSnapshot;
+  actionId: string;
+  epoch: number;
+  nowMs: number;
+}): WritePlan {
+  const { command, snapshot, actionId, epoch, nowMs } = params;
+  const nowIso = new Date(nowMs).toISOString();
+  const sentinelKey = sanitizeRtdbKey(actionId);
+
+  switch (command.kind) {
+    case 'customer_save': {
+      const ad = (command.customer.ad || '').trim();
+      const soyad = (command.customer.soyad || '').trim();
+      if (!ad || !soyad) {
+        return { valid: false, reason: 'Müşteri ad ve soyadı zorunludur.' };
+      }
+
+      if (command.mode === 'update') {
+        const id = (command.customer.id || '').trim();
+        const existing = snapshot.customers.find((c) => c.id === id);
+        if (!existing) {
+          return { valid: false, reason: 'Güncellenecek müşteri bulunamadı.' };
+        }
+        if (isDuplicateCustomerName(snapshot.customers, ad, soyad, id)) {
+          return {
+            valid: false,
+            reason: `"${ad} ${soyad}" adında başka bir müşteri zaten mevcut.`,
+          };
+        }
+        const clean: Customer = {
+          ...existing,
+          ad,
+          soyad,
+          telefon: (command.customer.telefon ?? existing.telefon ?? '').trim(),
+          email: (command.customer.email ?? existing.email ?? '').trim(),
+          adres: (command.customer.adres ?? existing.adres ?? '').trim(),
+          not: (command.customer.not ?? existing.not ?? '').trim(),
+          updatedAt: nowIso,
+        };
+        return {
+          valid: true,
+          writeMode: 'put',
+          targetCollection: 'customers',
+          deterministicRecordId: id,
+          musteriId: id,
+          recordPayload: clean,
+          successMessage: 'Müşteri bilgileri güncellendi.',
+          responseData: clean,
+        };
+      }
+
+      if (isDuplicateCustomerName(snapshot.customers, ad, soyad)) {
+        return {
+          valid: false,
+          reason: `"${ad} ${soyad}" adında kayıtlı bir müşteri zaten mevcut.`,
+        };
+      }
+      const id = sanitizeRtdbKey(command.customer.id || `cust_${command.clientMutationId}`);
+      const clean: Customer = {
+        id,
+        ad,
+        soyad,
+        telefon: (command.customer.telefon || '').trim(),
+        email: (command.customer.email || '').trim(),
+        adres: (command.customer.adres || '').trim(),
+        not: (command.customer.not || '').trim(),
+        sira: getNextCustomerSira(snapshot.customers),
+        createdAt: toIsoStringSafe(command.customer.createdAt, nowIso),
+        updatedAt: nowIso,
+      };
+      return {
+        valid: true,
+        writeMode: 'put',
+        targetCollection: 'customers',
+        deterministicRecordId: id,
+        musteriId: id,
+        recordPayload: clean,
+        successMessage: 'Müşteri kaydedildi.',
+        responseData: clean,
+      };
+    }
+
+    case 'customer_delete': {
+      const customer = snapshot.customers.find((c) => c.id === command.customerId);
+      if (!customer) {
+        return { valid: false, reason: 'Silinecek müşteri bulunamadı.' };
+      }
+      const relatedEmanets = snapshot.emanets.filter((e) => e.musteriId === customer.id);
+      const relatedDebts = snapshot.debts.filter((d) => d.musteriId === customer.id);
+      const expiresAt = new Date(nowMs + TRASH_RETENTION_MS).toISOString();
+
+      const updates: Record<string, unknown> = {
+        [`customers/${customer.id}`]: null,
+        [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+      };
+      const relatedTrashIds: string[] = [];
+
+      relatedEmanets.forEach((e, idx) => {
+        const trashId = `trash_e_${idx}_${sentinelKey}`;
+        relatedTrashIds.push(trashId);
+        updates[`emanets/${e.id}`] = null;
+        updates[`trash/${trashId}`] = {
+          id: trashId,
+          originalId: e.id,
+          type: 'emanet',
+          data: e,
+          parentCustomerId: customer.id,
+          deletedAt: nowIso,
+          expiresAt,
+        };
+      });
+
+      relatedDebts.forEach((d, idx) => {
+        const trashId = `trash_d_${idx}_${sentinelKey}`;
+        relatedTrashIds.push(trashId);
+        updates[`debts/${d.id}`] = null;
+        updates[`trash/${trashId}`] = {
+          id: trashId,
+          originalId: d.id,
+          type: 'debt',
+          data: d,
+          parentCustomerId: customer.id,
+          deletedAt: nowIso,
+          expiresAt,
+        };
+      });
+
+      const customerTrashId = `trash_c_${sentinelKey}`;
+      updates[`trash/${customerTrashId}`] = {
+        id: customerTrashId,
+        originalId: customer.id,
+        type: 'customer',
+        data: customer,
+        relatedTrashIds,
+        relatedSummary: { emanets: relatedEmanets.length, debts: relatedDebts.length },
+        deletedAt: nowIso,
+        expiresAt,
+      };
+
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'customers',
+        deterministicRecordId: customer.id,
+        musteriId: customer.id,
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: updates,
+        successMessage: 'Müşteri ve ilişkili kayıtlar çöp kutusuna taşındı.',
+      };
+    }
+
+    case 'emanet_save': {
+      const amount = toPositiveAmount(command.record.miktar);
+      if (amount === null) {
+        return { valid: false, reason: 'Miktar sıfırdan büyük geçerli bir sayı olmalıdır.' };
+      }
+      const customer = snapshot.customers.find((c) => c.id === command.record.musteriId);
+      if (!customer) {
+        return { valid: false, reason: 'Seçilen müşteri aktif müşteri listesinde bulunamadı.' };
+      }
+      const tur = snapshot.emanetTypes.find((t) => t.id === command.record.turId);
+      if (!tur) {
+        return { valid: false, reason: 'Seçilen emanet türü bulunamadı.' };
+      }
+
+      const excludeId = command.mode === 'update' ? command.record.id : undefined;
+      if (command.mode === 'update') {
+        if (!excludeId || !snapshot.emanets.some((e) => e.id === excludeId)) {
+          return { valid: false, reason: 'Güncellenecek emanet kaydı bulunamadı.' };
+        }
+      }
+      if (command.record.islemTipi === 'emanet-al') {
+        const check = validateReturnAmount(
+          snapshot.emanets,
+          customer.id,
+          tur.id,
+          amount,
+          excludeId,
+        );
+        if (!check.valid) {
+          return { valid: false, reason: check.message || 'İade tutarı geçersiz.' };
+        }
+      }
+
+      const existing = excludeId ? snapshot.emanets.find((e) => e.id === excludeId) : undefined;
+      const recordId = sanitizeRtdbKey(
+        excludeId || command.record.id || `eman_${command.clientMutationId}`,
+      );
+      const clean: EmanetRecord = {
+        id: recordId,
+        musteriId: customer.id,
+        turId: tur.id,
+        islemTipi: command.record.islemTipi,
+        miktar: amount,
+        aciklama: (command.record.aciklama ?? existing?.aciklama ?? '').trim(),
+        tarih: toIsoStringSafe(command.record.tarih, existing?.tarih || nowIso),
+        createdAt: existing?.createdAt || toIsoStringSafe(command.record.createdAt, nowIso),
+        updatedAt: nowIso,
+      };
+      return {
+        valid: true,
+        writeMode: 'put',
+        targetCollection: 'emanets',
+        deterministicRecordId: recordId,
+        musteriId: customer.id,
+        recordPayload: clean,
+        successMessage: command.mode === 'update' ? 'Emanet kaydı güncellendi.' : 'Emanet kaydı oluşturuldu.',
+        responseData: clean,
+      };
+    }
+
+    case 'emanet_delete': {
+      const target = snapshot.emanets.find((e) => e.id === command.recordId);
+      if (!target) {
+        return { valid: false, reason: 'Silinecek emanet kaydı bulunamadı.' };
+      }
+      const trashId = `trash_e_${sentinelKey}`;
+      const expiresAt = new Date(nowMs + TRASH_RETENTION_MS).toISOString();
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'emanets',
+        deterministicRecordId: target.id,
+        musteriId: target.musteriId,
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: {
+          [`emanets/${target.id}`]: null,
+          [`trash/${trashId}`]: {
+            id: trashId,
+            originalId: target.id,
+            type: 'emanet',
+            data: target,
+            deletedAt: nowIso,
+            expiresAt,
+          },
+          [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+        },
+        successMessage: 'Emanet kaydı çöp kutusuna taşındı.',
+      };
+    }
+
+    case 'debt_save': {
+      const amount = toPositiveAmount(command.record.miktar);
+      if (amount === null) {
+        return { valid: false, reason: 'Miktar sıfırdan büyük geçerli bir sayı olmalıdır.' };
+      }
+      const customer = snapshot.customers.find((c) => c.id === command.record.musteriId);
+      if (!customer) {
+        return { valid: false, reason: 'Seçilen müşteri aktif müşteri listesinde bulunamadı.' };
+      }
+      const tur = snapshot.emanetTypes.find((t) => t.id === command.record.turId);
+      if (!tur) {
+        return { valid: false, reason: 'Seçilen emanet/borç türü bulunamadı.' };
+      }
+
+      const excludeId = command.mode === 'update' ? command.record.id : undefined;
+      if (command.mode === 'update') {
+        if (!excludeId || !snapshot.debts.some((d) => d.id === excludeId)) {
+          return { valid: false, reason: 'Güncellenecek borç kaydı bulunamadı.' };
+        }
+      }
+      if (command.record.islemTipi === 'borc-ode') {
+        const check = validateDebtPaymentAmount(
+          snapshot.debts,
+          customer.id,
+          tur.id,
+          amount,
+          excludeId,
+        );
+        if (!check.valid) {
+          return { valid: false, reason: check.message || 'Ödeme tutarı geçersiz.' };
+        }
+      }
+
+      const existing = excludeId ? snapshot.debts.find((d) => d.id === excludeId) : undefined;
+      const recordId = sanitizeRtdbKey(
+        excludeId || command.record.id || `debt_${command.clientMutationId}`,
+      );
+      const clean: DebtRecord = {
+        id: recordId,
+        musteriId: customer.id,
+        turId: tur.id,
+        islemTipi: command.record.islemTipi,
+        miktar: amount,
+        aciklama: (command.record.aciklama ?? existing?.aciklama ?? '').trim(),
+        tarih: toIsoStringSafe(command.record.tarih, existing?.tarih || nowIso),
+        createdAt: existing?.createdAt || toIsoStringSafe(command.record.createdAt, nowIso),
+        updatedAt: nowIso,
+      };
+      return {
+        valid: true,
+        writeMode: 'put',
+        targetCollection: 'debts',
+        deterministicRecordId: recordId,
+        musteriId: customer.id,
+        recordPayload: clean,
+        successMessage: command.mode === 'update' ? 'Borç kaydı güncellendi.' : 'Borç kaydı oluşturuldu.',
+        responseData: clean,
+      };
+    }
+
+    case 'debt_delete': {
+      const target = snapshot.debts.find((d) => d.id === command.recordId);
+      if (!target) {
+        return { valid: false, reason: 'Silinecek borç kaydı bulunamadı.' };
+      }
+      const trashId = `trash_d_${sentinelKey}`;
+      const expiresAt = new Date(nowMs + TRASH_RETENTION_MS).toISOString();
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'debts',
+        deterministicRecordId: target.id,
+        musteriId: target.musteriId,
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: {
+          [`debts/${target.id}`]: null,
+          [`trash/${trashId}`]: {
+            id: trashId,
+            originalId: target.id,
+            type: 'debt',
+            data: target,
+            deletedAt: nowIso,
+            expiresAt,
+          },
+          [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+        },
+        successMessage: 'Borç kaydı çöp kutusuna taşındı.',
+      };
+    }
+
+    case 'type_save': {
+      const isim = (command.emanetType.isim || '').trim();
+      if (!isim) {
+        return { valid: false, reason: 'Tür adı boş olamaz.' };
+      }
+      const existing =
+        command.mode === 'update'
+          ? snapshot.emanetTypes.find((t) => t.id === command.emanetType.id)
+          : undefined;
+      if (command.mode === 'update' && !existing) {
+        return { valid: false, reason: 'Güncellenecek emanet türü bulunamadı.' };
+      }
+      const recordId = sanitizeRtdbKey(
+        existing?.id || command.emanetType.id || `type_${command.clientMutationId}`,
+      );
+      const clean: EmanetType = {
+        id: recordId,
+        isim,
+        takipSekli: normalizeTakipSekli(command.emanetType.takipSekli),
+        sembol: (command.emanetType.sembol || existing?.sembol || 'Au').trim(),
+        renk: (command.emanetType.renk || existing?.renk || '#B38B3F').trim(),
+        aciklama: (command.emanetType.aciklama ?? existing?.aciklama ?? '').trim(),
+        createdAt: existing?.createdAt || toIsoStringSafe(command.emanetType.createdAt, nowIso),
+        updatedAt: nowIso,
+      };
+      return {
+        valid: true,
+        writeMode: 'put',
+        targetCollection: 'emanetTypes',
+        deterministicRecordId: recordId,
+        musteriId: '__types__',
+        recordPayload: clean,
+        successMessage: command.mode === 'update' ? 'Emanet türü güncellendi.' : 'Emanet türü oluşturuldu.',
+        responseData: clean,
+      };
+    }
+
+    case 'type_delete': {
+      const target = snapshot.emanetTypes.find((t) => t.id === command.typeId);
+      if (!target) {
+        return { valid: false, reason: 'Silinecek emanet türü bulunamadı.' };
+      }
+      const trashId = `trash_t_${sentinelKey}`;
+      const expiresAt = new Date(nowMs + TRASH_RETENTION_MS).toISOString();
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'emanetTypes',
+        deterministicRecordId: target.id,
+        musteriId: '__types__',
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: {
+          [`emanetTypes/${target.id}`]: null,
+          [`trash/${trashId}`]: {
+            id: trashId,
+            originalId: target.id,
+            type: 'emanetType',
+            data: target,
+            deletedAt: nowIso,
+            expiresAt,
+          },
+          [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+        },
+        successMessage: 'Emanet türü çöp kutusuna taşındı.',
+      };
+    }
+
+    case 'trash_restore': {
+      const trashList = snapshot.trash || [];
+      const item = trashList.find((t) => t.id === command.trashId);
+      if (!item) {
+        return { valid: false, reason: 'Bu kayıt zaten geri yüklenmiş veya kalıcı olarak silinmiş.' };
+      }
+      const expMs = new Date(item.expiresAt).getTime();
+      if (Number.isFinite(expMs) && expMs <= nowMs) {
+        return { valid: false, reason: 'Süresi dolmuş kayıt geri yüklenemez.' };
+      }
+
+      const updates: Record<string, unknown> = {
+        [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+      };
+      let restoredEmanets = 0;
+      let restoredDebts = 0;
+
+      if (item.type === 'customer') {
+        if (snapshot.customers.some((c) => c.id === item.originalId)) {
+          return { valid: false, reason: 'Bu müşteri zaten aktif müşteri listesinde mevcut.' };
+        }
+        updates[`customers/${item.originalId}`] = {
+          ...item.data,
+          id: item.originalId,
+          updatedAt: nowIso,
+        };
+        updates[`trash/${item.id}`] = null;
+
+        const relatedSet = new Set(item.relatedTrashIds || []);
+        for (const t of trashList) {
+          if (t.id === item.id) continue;
+          const isRelated =
+            relatedSet.has(t.id) ||
+            t.parentCustomerId === item.originalId ||
+            ((t.type === 'emanet' || t.type === 'debt') && t.data?.musteriId === item.originalId);
+          if (!isRelated) continue;
+          const tExp = new Date(t.expiresAt).getTime();
+          if (Number.isFinite(tExp) && tExp <= nowMs) continue;
+          if (t.type === 'emanet') {
+            updates[`emanets/${t.originalId}`] = { ...t.data, id: t.originalId };
+            updates[`trash/${t.id}`] = null;
+            restoredEmanets++;
+          } else if (t.type === 'debt') {
+            updates[`debts/${t.originalId}`] = { ...t.data, id: t.originalId };
+            updates[`trash/${t.id}`] = null;
+            restoredDebts++;
+          }
+        }
+      } else if (item.type === 'emanet') {
+        const musteriId = String(item.data?.musteriId || '');
+        if (!snapshot.customers.some((c) => c.id === musteriId)) {
+          return {
+            valid: false,
+            reason: 'Bu emanet kaydının müşterisi aktif değil. Önce müşteriyi geri yüklemelisiniz.',
+          };
+        }
+        if (snapshot.emanets.some((e) => e.id === item.originalId)) {
+          return { valid: false, reason: 'Bu emanet hareketi zaten geri yüklenmiş.' };
+        }
+        updates[`emanets/${item.originalId}`] = { ...item.data, id: item.originalId };
+        updates[`trash/${item.id}`] = null;
+        restoredEmanets = 1;
+      } else if (item.type === 'debt') {
+        const musteriId = String(item.data?.musteriId || '');
+        if (!snapshot.customers.some((c) => c.id === musteriId)) {
+          return {
+            valid: false,
+            reason: 'Bu borç kaydının müşterisi aktif değil. Önce müşteriyi geri yüklemelisiniz.',
+          };
+        }
+        if (snapshot.debts.some((d) => d.id === item.originalId)) {
+          return { valid: false, reason: 'Bu borç hareketi zaten geri yüklenmiş.' };
+        }
+        updates[`debts/${item.originalId}`] = { ...item.data, id: item.originalId };
+        updates[`trash/${item.id}`] = null;
+        restoredDebts = 1;
+      } else if (item.type === 'emanetType') {
+        if (snapshot.emanetTypes.some((t) => t.id === item.originalId)) {
+          return { valid: false, reason: 'Bu emanet türü zaten aktif türlerde mevcut.' };
+        }
+        updates[`emanetTypes/${item.originalId}`] = { ...item.data, id: item.originalId };
+        updates[`trash/${item.id}`] = null;
+      }
+
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'trash',
+        deterministicRecordId: item.id,
+        musteriId: String(item.data?.musteriId || item.originalId || '__trash__'),
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: updates,
+        successMessage: 'Kayıt çöp kutusundan geri yüklendi.',
+        responseData: { restoredEmanets, restoredDebts },
+      };
+    }
+
+    case 'trash_delete_permanent': {
+      const ids = command.trashIds.map((id) => id.trim()).filter(Boolean);
+      if (ids.length === 0) {
+        return { valid: false, reason: 'Silinecek çöp kutusu öğesi belirtilmedi.' };
+      }
+      const updates: Record<string, unknown> = {
+        [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+      };
+      for (const id of ids) {
+        updates[`trash/${id}`] = null;
+      }
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'trash',
+        deterministicRecordId: sentinelKey,
+        musteriId: '__trash__',
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: updates,
+        successMessage: 'Seçili çöp kutusu kayıtları kalıcı olarak silindi.',
+      };
+    }
+
+    case 'trash_empty': {
+      const updates: Record<string, unknown> = {
+        [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+      };
+      for (const t of snapshot.trash || []) {
+        updates[`trash/${t.id}`] = null;
+      }
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'trash',
+        deterministicRecordId: sentinelKey,
+        musteriId: '__trash__',
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: updates,
+        successMessage: 'Çöp kutusu boşaltıldı.',
+      };
+    }
+
+    case 'settings_save': {
+      const updates: Record<string, unknown> = {
+        [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+      };
+      for (const [key, val] of Object.entries(command.settings || {})) {
+        if (val !== undefined) {
+          updates[`settings/${key}`] = val;
+        }
+      }
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'customers',
+        deterministicRecordId: sentinelKey,
+        musteriId: '__settings__',
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: updates,
+        successMessage: 'Ayarlar güncellendi.',
+      };
+    }
+
+    case 'backup_import': {
+      const { payload } = command;
+      const updates: Record<string, unknown> = {
+        [`katipMutations/${sentinelKey}`]: { actionId, epoch, completedAt: nowIso },
+      };
+
+      for (const oldC of snapshot.customers) updates[`customers/${oldC.id}`] = null;
+      for (const oldE of snapshot.emanets) updates[`emanets/${oldE.id}`] = null;
+      for (const oldD of snapshot.debts) updates[`debts/${oldD.id}`] = null;
+      for (const oldT of snapshot.emanetTypes) updates[`emanetTypes/${oldT.id}`] = null;
+
+      for (const [id, c] of Object.entries(payload.customers || {})) {
+        updates[`customers/${id}`] = c;
+      }
+      for (const [id, e] of Object.entries(payload.emanets || {})) {
+        updates[`emanets/${id}`] = e;
+      }
+      for (const [id, d] of Object.entries(payload.debts || {})) {
+        updates[`debts/${id}`] = d;
+      }
+      for (const [id, t] of Object.entries(payload.emanetTypes || {})) {
+        updates[`emanetTypes/${id}`] = t;
+      }
+      if (payload.settings && typeof payload.settings === 'object') {
+        for (const [key, val] of Object.entries(payload.settings)) {
+          if (val !== undefined) updates[`settings/${key}`] = val;
+        }
+      }
+
+      return {
+        valid: true,
+        writeMode: 'patch',
+        targetCollection: 'customers',
+        deterministicRecordId: sentinelKey,
+        musteriId: '__backup_import__',
+        mutationSentinelKey: sentinelKey,
+        patchUpdates: updates,
+        successMessage: 'Yedek başarıyla geri yüklendi.',
+      };
+    }
+  }
 }
