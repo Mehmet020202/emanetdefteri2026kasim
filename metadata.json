@@ -1,0 +1,8 @@
+{
+  "name": "Emanet Defteri",
+  "description": "Kuyumcu ve ziynet işletmeleri için müşteri emanet, borç ve net bakiye takip uygulaması.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
